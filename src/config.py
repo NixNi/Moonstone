@@ -48,6 +48,7 @@ PRESERVE_FILES = [
     "lists/list-exclude-user.txt",
     "lists/ipset-exclude-user.txt",
     "utils/game_filter.enabled",
+    "utils/youtube_ws.enabled",
 ]
 
 # Encoding for legacy batch files (cp866); current strategy files are UTF-8.

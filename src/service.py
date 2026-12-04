@@ -153,29 +153,119 @@ def _expand_percent_vars(text, variables, batch_path):
 
 def _get_game_filter_state(batch_dir):
     """
-    Mirror service.bat :game_switch_status.
+    Mirror service.bat :game_switch_status (both legacy and zapret2 formats).
 
     With the game filter disabled (default) winws receives dummy port "12".
-    When enabled (utils/game_filter.enabled contains all/tcp/udp) the value
-    becomes "1024-65535" for the enabled protocols.
+    When enabled (utils/game_filter.enabled contains all/tcp/udp or
+    mode=all/tcp/udp with optional tcp=/udp= port ranges) the value becomes
+    "1024-65535" (or the configured range) for the enabled protocols.
     """
     flag_file = batch_dir / "utils" / "game_filter.enabled"
     tcp, udp = "12", "12"
+    tcp_range = "1024-65535"
+    udp_range = "1024-65535"
+    range_re = re.compile(r'^\d+(-\d+)?(,\d+(-\d+)?)*$')
+    mode = ""
+
     if flag_file.exists():
         try:
             content = flag_file.read_text(encoding="utf-8", errors="ignore")
-            mode = content.strip().splitlines()[0].strip().lower()
+            for raw_line in content.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if "=" in line:
+                    key, val = (part.strip() for part in line.split("=", 1))
+                    key_l = key.lower()
+                    if key_l == "mode":
+                        mode = val.lower()
+                    elif key_l == "all":
+                        mode = "all"
+                    elif key_l == "tcp":
+                        if not val:
+                            mode = "tcp"
+                        elif range_re.match(val):
+                            tcp_range = val
+                    elif key_l == "udp":
+                        if not val:
+                            mode = "udp"
+                        elif range_re.match(val):
+                            udp_range = val
+                elif not mode:
+                    mode = line.lower()
         except OSError as e:
             logging.error(f"Ошибка чтения game_filter.enabled: {e}")
             mode = ""
+
         if mode == "all":
-            tcp = udp = "1024-65535"
+            tcp, udp = tcp_range, udp_range
         elif mode == "tcp":
-            tcp, udp = "1024-65535", "12"
+            tcp, udp = tcp_range, "12"
         elif mode == "udp":
-            tcp, udp = "12", "1024-65535"
+            tcp, udp = "12", udp_range
+
     logging.info(f"Game filter состояние: tcp={tcp}, udp={udp}")
     return tcp, udp
+
+
+_YOUTUBE_WS_MODES = {
+    "ws-fake": (
+        "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 "
+        "--lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
+        "--blob=gz:0x00000000",
+    ),
+    "ws-disorder": (
+        "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero",
+        "",
+    ),
+    "ws-disorder2": (
+        "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero",
+        "",
+    ),
+}
+
+
+def _get_youtube_ws_state(batch_dir):
+    """
+    Mirror service.bat :youtube_ws_status for zapret2 strategies.
+
+    Reads utils/youtube_ws.enabled (defaults to ws-disorder if missing)
+    and returns (YoutubeWSOptions, YoutubeWSProfile).
+    """
+    flag_file = batch_dir / "utils" / "youtube_ws.enabled"
+    requested_mode = "ws-disorder"
+    if flag_file.exists():
+        try:
+            content = flag_file.read_text(encoding="utf-8", errors="ignore")
+            for raw_line in content.splitlines():
+                match = re.match(r'^mode=([a-z][a-z0-9-]*)$', raw_line.strip(), re.IGNORECASE)
+                if match:
+                    requested_mode = match.group(1).lower()
+        except OSError as e:
+            logging.error(f"Ошибка чтения youtube_ws.enabled: {e}")
+
+    if requested_mode not in _YOUTUBE_WS_MODES:
+        logging.info(f"YouTube WS состояние: disabled (mode={requested_mode})")
+        return "", ""
+
+    actions, extra = _YOUTUBE_WS_MODES[requested_mode]
+    lua_dir = str(batch_dir / "lua") + "\\"
+    options = (
+        f'--wf-tcp-empty=1 --ipcache-hostname=1 '
+        f'--lua-init=@"{lua_dir}wssize-compensate.lua" '
+        f'--lua-init=@"{lua_dir}wssize-retry.lua"'
+    )
+    if extra:
+        options = f"{options} {extra}"
+    profile = (
+        "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com "
+        "--payload=all --in-range=-s1 --lua-desync=wssize_first_retry "
+        "--lua-desync=wssize_compensate --in-range=x "
+        "--lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello "
+        f"{actions} --new"
+    )
+    logging.info(f"YouTube WS состояние: {requested_mode}")
+    return options, profile
 
 
 def _split_cmd_line(line):
@@ -281,21 +371,24 @@ def parse_bat_file(batch_path):
     # runtime); create the placeholders so winws can actually start.
     load_user_lists(batch_dir)
 
-    # Locate the "start ... winws.exe" command (may be a continuation).
+    # Locate the "start ... winws.exe" or "start ... winws2.exe" command.
     start_idx = None
     for idx, line in enumerate(lines):
-        if "winws.exe" in line and line.lstrip().startswith("start"):
+        if ("winws2.exe" in line or "winws.exe" in line) and line.lstrip().startswith("start"):
             start_idx = idx
             break
     if start_idx is None:
-        raise BatParseError(f"Could not parse winws.exe command from batch file: {batch_path}")
+        raise BatParseError(f"Could not parse winws command from batch file: {batch_path}")
 
-    # Join continuation lines (cmb strips ^ + newline, preserving the space
-    # that preceded the caret).
+    # Join continuation lines (cmd strips ^ + newline; skip blank lines like
+    # `for /f` in service.bat does for zapret2 strategies).
     command_lines = []
     for line in lines[start_idx:]:
-        command_lines.append(line.rstrip())
-        if not line.rstrip().endswith("^"):
+        stripped = line.rstrip()
+        if not stripped:
+            continue
+        command_lines.append(stripped)
+        if not stripped.endswith("^"):
             break
     joined = " ".join(line.rstrip().rstrip("^").rstrip() for line in command_lines)
     logging.debug(f"Склеенная команда: {joined}")
@@ -305,12 +398,16 @@ def parse_bat_file(batch_path):
     # gets restored into the final args string.
     joined = joined.replace("^!", "EXCL_MARK")
 
-    # Collect set "VAR=value" assignments and game filter state.
+    # Collect set "VAR=value" assignments, game filter and YouTube WS state.
     variables = _collect_set_vars(lines)
     game_tcp, game_udp = _get_game_filter_state(batch_dir)
     variables.setdefault("GameFilterTCP", game_tcp)
     variables.setdefault("GameFilterUDP", game_udp)
     variables.setdefault("GameFilter", game_tcp)
+
+    yt_options, yt_profile = _get_youtube_ws_state(batch_dir)
+    variables.setdefault("YoutubeWSOptions", yt_options)
+    variables.setdefault("YoutubeWSProfile", yt_profile)
 
     expanded = _expand_percent_vars(joined, variables, batch_path)
     if "%" in expanded:
@@ -319,15 +416,20 @@ def parse_bat_file(batch_path):
     # Strip the `start "title" /min ` prefix.
     start_match = re.match(r'^start\s+"[^"]*"\s+/min\s+(.*)$', expanded)
     if not start_match:
-        raise BatParseError(f"Could not parse winws.exe start command: {batch_path}")
+        raise BatParseError(f"Could not parse winws start command: {batch_path}")
     remainder = start_match.group(1).strip()
 
     tokens = _split_cmd_line(remainder)
     if not tokens:
-        raise BatParseError(f"Empty winws.exe command in batch file: {batch_path}")
+        raise BatParseError(f"Empty winws command in batch file: {batch_path}")
 
     executable = tokens[0].strip('"')
-    args = _convert_args(tokens[1:], batch_dir)
+    if Path(executable).name.lower() == "winws2.exe":
+        # zapret2 already uses key=value flags and expects --chdir so
+        # Lua scripts (e.g. blobs.lua) resolve bin/ assets in CWD.
+        args = " ".join(["--chdir"] + tokens[1:]).replace("EXCL_MARK", "^!")
+    else:
+        args = _convert_args(tokens[1:], batch_dir)
 
     if not Path(executable).exists():
         raise BatParseError(f"Executable not found: {executable}")
@@ -423,11 +525,18 @@ def clean_windivert():
     run_cmd('sc.exe delete "WinDivert14"')
 
 
+def _kill_winws_processes(timeout_seconds=2.0):
+    """Forcefully terminate any running winws.exe / winws2.exe processes."""
+    logging.info("Завершение оставшихся процессов winws.exe / winws2.exe...")
+    run_cmd('taskkill /IM winws.exe /IM winws2.exe /F /T')
+    _wait_for_process_exit("winws.exe", timeout_seconds=timeout_seconds)
+    _wait_for_process_exit("winws2.exe", timeout_seconds=timeout_seconds)
+
+
 def clean_residual_processes():
-    """Clean up any leftover winws.exe and WinDivert instances."""
-    logging.info("Очистка остаточных процессов winws.exe и служб WinDivert...")
-    run_cmd('taskkill /IM winws.exe /F /T')
-    _wait_for_process_exit("winws.exe", timeout_seconds=1.5)
+    """Clean up any leftover winws/winws2 processes and WinDivert instances."""
+    logging.info("Очистка остаточных процессов winws/winws2 и служб WinDivert...")
+    _kill_winws_processes(timeout_seconds=1.5)
     clean_windivert()
 
 
@@ -438,10 +547,7 @@ def stop_service():
         run_cmd(f'net stop "{SERVICE_NAME}" /y')
         run_cmd(f'sc.exe stop "{SERVICE_NAME}"')
 
-    # Forcefully terminate any residual winws.exe processes
-    logging.info("Завершение оставшихся процессов winws.exe...")
-    run_cmd('taskkill /IM winws.exe /F /T')
-    _wait_for_process_exit("winws.exe", timeout_seconds=2.0)
+    _kill_winws_processes(timeout_seconds=2.0)
 
     # Clean up WinDivert kernel driver services
     clean_windivert()

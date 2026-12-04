@@ -131,8 +131,8 @@ def _validate_bundle(root: Path):
         raise UpdateError("В архиве не найден service.bat")
     if not (root / "bin").is_dir():
         raise UpdateError("В архиве не найдена папка bin/")
-    if not (root / "bin" / "winws.exe").exists():
-        raise UpdateError("В архиве не найден winws.exe")
+    if not ((root / "bin" / "winws2.exe").exists() or (root / "bin" / "winws.exe").exists()):
+        raise UpdateError("В архиве не найден winws.exe или winws2.exe")
     if not (root / "lists").is_dir():
         raise UpdateError("В архиве не найдена папка lists/")
     if not any(p.name.lower().endswith(".bat") and not p.name.lower().startswith("service")
